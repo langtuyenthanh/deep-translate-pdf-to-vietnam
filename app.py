@@ -14,7 +14,15 @@ from deep_translator.openai_compatible import (
 import logging
 import argparse
 import translation_cache
-from pdf_translator import COLOR_MAP, get_blocks, write_translated_page
+from pdf_translator import (
+    COLOR_MAP,
+    get_blocks,
+    write_translated_page,
+    DeeplWithGoogleFallback,
+    deepl_usage,
+    ENGINE_DEEPL,
+    ENGINE_GOOGLE,
+)
 
 # Constants
 DEFAULT_PAGES_PER_LOAD = 2
@@ -26,10 +34,12 @@ TRANSLATORS = {
     'OpenAI Compatible': OpenAICompatibleTranslator,
     'OpenAI': OpenAICompatibleTranslator,
     'Google': GoogleTranslator,
+    'DeepL': DeeplWithGoogleFallback,
 }
 
 # Target language options for ChatGPT
 LANGUAGE_OPTIONS = {
+    "Tiếng Việt": "vi",
     "简体中文": "zh-CN",
     "繁體中文": "zh-TW",
     "English": "en",
@@ -50,12 +60,17 @@ SOURCE_LANGUAGE_OPTIONS = {
     "Español": "es",
     "Français": "fr",
     "Deutsch": "de",
+    "Tiếng Việt": "vi",
     "Auto": "auto",
 }
 
 # Global translation configuration
 TRANSLATOR_CONFIG = {
-    "type": "Google",  # Options: "Google" or "OpenAI"
+    "type": "DeepL",  # Options: "DeepL", "Google" or "OpenAI"
+    # DeepL settings; falls back to Google Translate when the quota runs out
+    "deepl": {
+        "default_api_key": os.getenv("DEEPL_API_KEY", ""),
+    },
     # OpenAI settings (used only if type is "OpenAI")
     "openai": {
         "default_api_base": DEFAULT_API_BASE,
@@ -74,9 +89,14 @@ def parse_args():
     parser.add_argument(
         '--translator', 
         type=str, 
-        choices=['google', 'openai'], 
-        default='google',
-        help='Specify translator type: google or openai'
+        choices=['deepl', 'google', 'openai'],
+        default='deepl',
+        help='Specify translator type: deepl, google or openai'
+    )
+    parser.add_argument(
+        '--deepl-api-key',
+        type=str,
+        help='DeepL API key (or set the DEEPL_API_KEY env var)'
     )
     parser.add_argument(
         '--api-base',
@@ -99,12 +119,16 @@ def parse_args():
 def update_translator_config(args):
     global TRANSLATOR_CONFIG
     
-    TRANSLATOR_CONFIG["type"] = "Google" if args.translator.lower() == "google" else "OpenAI"
-    
+    TRANSLATOR_CONFIG["type"] = {
+        "deepl": "DeepL", "google": "Google"
+    }.get(args.translator.lower(), "OpenAI")
+    if args.deepl_api_key:
+        TRANSLATOR_CONFIG["deepl"]["default_api_key"] = args.deepl_api_key
+
     if args.translator.lower() == "google":
         if args.api_base:
             TRANSLATOR_CONFIG["google"]["default_api_base"] = args.api_base
-    else:  # OpenAI
+    elif args.translator.lower() == "openai":
         if args.api_base:
             TRANSLATOR_CONFIG["openai"]["default_api_base"] = args.api_base
         if args.api_key:
@@ -163,6 +187,12 @@ def translate_blocks(texts, translator, translator_name: str, target_lang: str):
     single batched LLM/Google call for the misses. Returns
     (translated_texts, failed_count). Failed blocks keep their original text.
     """
+    if isinstance(translator, DeeplWithGoogleFallback):
+        results, failed, _ = _translate_blocks_deepl(
+            texts, translator, target_lang
+        )
+        return results, failed
+
     model_id = _translator_model_id(translator, translator_name)
     source = getattr(translator, "_source", "auto")
     target = target_lang
@@ -220,6 +250,105 @@ def translate_blocks(texts, translator, translator_name: str, target_lang: str):
     return results, failed
 
 
+def _translate_blocks_deepl(texts, translator, target_lang):
+    """Like translate_blocks, for DeepL with Google fallback.
+
+    Each block is cached under the engine that really translated it, so a
+    Google fallback result is never served later as a DeepL one. Google
+    cache entries are only reused while DeepL is unavailable.
+    Returns (translated_texts, failed_count, used_google).
+    """
+    source = translator._source
+    results = [None] * len(texts)
+    misses_idx, misses_text = [], []
+    used_google = False
+
+    def cache_get(engine, text):
+        model = translator.model if engine == ENGINE_DEEPL else ""
+        return translation_cache.get(engine, source, target_lang, model, text)
+
+    for i, text in enumerate(texts):
+        if not text or not text.strip():
+            results[i] = text
+            continue
+        cached = cache_get(ENGINE_DEEPL, text)
+        if cached is None and translator.exhausted:
+            cached = cache_get(ENGINE_GOOGLE, text)
+            if cached is not None:
+                used_google = True
+        if cached is not None:
+            results[i] = cached
+        else:
+            misses_idx.append(i)
+            misses_text.append(text)
+
+    failed = 0
+    if misses_text:
+        translated = translator.translate_batch(misses_text)
+        for idx, text, out, engine in zip(
+            misses_idx, misses_text, translated, translator.last_engines
+        ):
+            if engine == ENGINE_GOOGLE:
+                used_google = True
+            if out is None:
+                results[idx] = text
+                failed += 1
+                continue
+            results[idx] = out
+            model = translator.model if engine == ENGINE_DEEPL else ""
+            translation_cache.put(engine, source, target_lang, model, text, out)
+
+    if used_google:
+        translator.mark_google_used()
+    return results, failed, used_google
+
+
+def get_deepl_state(api_key: str) -> dict:
+    """Per-key DeepL/Google fallback state that survives Streamlit reruns."""
+    state = st.session_state.get("deepl_state")
+    if state is None or state.get("api_key") != api_key:
+        state = {"api_key": api_key}
+        st.session_state.deepl_state = state
+    return state
+
+
+def make_translator(translator_type, source_lang, target_lang_code):
+    if translator_type == "Google":
+        return GoogleTranslator(source=source_lang, target=target_lang_code)
+    if translator_type == "DeepL":
+        api_key = st.session_state.api_settings.get('deepl_api_key', '')
+        return DeeplWithGoogleFallback(
+            api_key=api_key,
+            source=source_lang,
+            target=target_lang_code,
+            state=get_deepl_state(api_key),
+            on_switch=lambda page, reason: st.toast(
+                f"⚠️ {reason}. Chuyển sang Google Translate từ trang {page}."
+            ),
+        )
+    return OpenAICompatibleTranslator(
+        source=source_lang,
+        target=target_lang_code,
+        api_key=st.session_state.api_settings.get('api_key'),
+        base_url=st.session_state.api_settings.get('api_base'),
+        model=st.session_state.api_settings.get('model')
+    )
+
+
+def show_fallback_notice(container):
+    """Tell the user from which page Google Translate replaced DeepL."""
+    state = st.session_state.get("deepl_state") or {}
+    first = state.get("fallback_from_page")
+    if first is None:
+        return
+    pages = sorted(state.get("google_pages", ()))
+    container.warning(
+        f"**{state.get('reason') or 'DeepL không dùng được'}** — "
+        f"từ **trang {first}** trở đi đang dùng **Google Translate**.\n\n"
+        f"Các trang đã dịch bằng Google: {', '.join(map(str, pages))}"
+    )
+
+
 def translate_pdf_pages(doc, doc_bytes, start_page, num_pages, translator, text_color, translator_name, target_lang):
     """Translate specific pages of a PDF document with progress and caching"""
     # Log translator information
@@ -227,6 +356,8 @@ def translate_pdf_pages(doc, doc_bytes, start_page, num_pages, translator, text_
     logging.info(f"Selected translator: {translator_name}, Class: {translator.__class__.__name__}")
     
     translated_pages = []
+    google_pages = set()  # 0-based pages that used Google Translate
+    is_deepl = isinstance(translator, DeeplWithGoogleFallback)
     total_pages = min(start_page + num_pages, doc.page_count) - start_page
     cache_hits = 0
     
@@ -268,12 +399,21 @@ def translate_pdf_pages(doc, doc_bytes, start_page, num_pages, translator, text_
 
             # Extract text blocks and translate via batch + block-level cache
             blocks = get_blocks(page)
-            translated_texts, failed = translate_blocks(
-                [b[4] for b in blocks],
-                translator,
-                translator_name,
-                target_lang,
-            )
+            used_google = False
+            if is_deepl:
+                translator.current_page = page_num
+                translated_texts, failed, used_google = (
+                    _translate_blocks_deepl(
+                        [b[4] for b in blocks], translator, target_lang
+                    )
+                )
+            else:
+                translated_texts, failed = translate_blocks(
+                    [b[4] for b in blocks],
+                    translator,
+                    translator_name,
+                    target_lang,
+                )
             if failed:
                 st.warning(
                     f"Page {page_num + 1}: {failed} block(s) failed to "
@@ -284,10 +424,15 @@ def translate_pdf_pages(doc, doc_bytes, start_page, num_pages, translator, text_
                 page, blocks, translated_texts, text_color=text_color
             )
 
-            # Save page-level PDF cache as a secondary cache layer
-            save_translation_cache(new_doc, cache_key)
+            # Save page-level PDF cache as a secondary cache layer.
+            # Pages that needed Google are not cached as "DeepL" pages, so
+            # they get a real DeepL translation once quota is back.
+            if used_google:
+                google_pages.add(page_num)
+            else:
+                save_translation_cache(new_doc, cache_key)
+                logging.info(f"Cached new translation for page {page_num + 1}")
             translated_pages.append(new_doc)
-            logging.info(f"Cached new translation for page {page_num + 1}")
         
         # Update progress
         progress = (i + 1) / total_pages
@@ -297,7 +442,8 @@ def translate_pdf_pages(doc, doc_bytes, start_page, num_pages, translator, text_
     progress_bar.empty()
     if cache_hits > 0:
         st.info(f"Used cache for {cache_hits} out of {total_pages} pages")
-    
+
+    st.session_state.last_google_pages = google_pages
     return translated_pages
 
 def get_page_image(page, scale=2):
@@ -361,6 +507,11 @@ def translate_all_pages(
     
     return output_doc
 
+@st.cache_data(ttl=60, show_spinner=False)
+def cached_deepl_usage(api_key: str):
+    return deepl_usage(api_key)
+
+
 def init_session_state():
     """Initialize session state variables"""
     if 'current_page' not in st.session_state:
@@ -397,6 +548,7 @@ def main():
             st.session_state.all_translated = False
             st.session_state.translated_doc = None
             st.session_state.previous_file = uploaded_file.name
+            st.session_state.pop("deepl_state", None)
             st.rerun()
             
         # Add source language selection
@@ -423,20 +575,44 @@ def main():
         target_lang = st.selectbox(
             "Target Language",
             options=list(LANGUAGE_OPTIONS.keys()),
-            index=0
+            index=0  # Default to Tiếng Việt
         )
         target_lang_code = LANGUAGE_OPTIONS[target_lang]
         
         # Add translator selection
         st.subheader("Translator Settings")
+        translator_options = ["DeepL", "Google", "OpenAI Compatible"]
         translator_type = st.radio(
             "Translator",
-            options=["Google", "OpenAI Compatible"],
-            index=0 if TRANSLATOR_CONFIG["type"] == "Google" else 1
+            options=translator_options,
+            index={"DeepL": 0, "Google": 1}.get(TRANSLATOR_CONFIG["type"], 2),
+            help="DeepL tự chuyển sang Google Translate khi hết quota."
         )
-        
+
         # API Configuration based on translator selection
-        if translator_type == "OpenAI Compatible":
+        if translator_type == "DeepL":
+            deepl_key = st.text_input(
+                "DeepL API Key",
+                value=TRANSLATOR_CONFIG["deepl"]["default_api_key"],
+                type="password",
+                help="Key gói Free kết thúc bằng ':fx'. Lấy key tại "
+                     "https://www.deepl.com/your-account/keys"
+            ).strip()
+            st.session_state.api_settings['deepl_api_key'] = deepl_key
+            if not deepl_key:
+                st.caption("Chưa có key: sẽ dùng Google Translate.")
+            else:
+                usage = cached_deepl_usage(deepl_key)
+                if usage and usage.get("character_limit"):
+                    used = usage.get("character_count", 0)
+                    limit = usage["character_limit"]
+                    st.progress(min(used / limit, 1.0))
+                    st.caption(
+                        f"DeepL đã dùng {used:,} / {limit:,} ký tự "
+                        f"(còn {max(limit - used, 0):,})"
+                    )
+            fallback_box = st.empty()
+        elif translator_type == "OpenAI Compatible":
             api_key = st.text_input(
                 "API Key",
                 value=TRANSLATOR_CONFIG["openai"]["default_api_key"],
@@ -467,7 +643,8 @@ def main():
     if uploaded_file is not None:
         doc_bytes = uploaded_file.read()
         doc = pymupdf.open(stream=doc_bytes)
-        
+        notice_box = st.empty()
+
         # Create two columns for side-by-side display
         col1, col2 = st.columns(2)
         
@@ -486,19 +663,9 @@ def main():
             
             try:
                 # Initialize translator based on user selection
-                if translator_type == "Google":
-                    translator = GoogleTranslator(
-                        source=source_lang,
-                        target=target_lang_code
-                    )
-                else:
-                    translator = OpenAICompatibleTranslator(
-                        source=source_lang,
-                        target=target_lang_code,
-                        api_key=st.session_state.api_settings.get('api_key'),
-                        base_url=st.session_state.api_settings.get('api_base'),
-                        model=st.session_state.api_settings.get('model')
-                    )
+                translator = make_translator(
+                    translator_type, source_lang, target_lang_code
+                )
 
                 # Translate current batch of pages
                 translated_pages = translate_pdf_pages(
@@ -513,10 +680,20 @@ def main():
                 )
                 
                 # Display translated pages
+                google_pages = st.session_state.get("last_google_pages", set())
                 for i, trans_doc in enumerate(translated_pages):
                     page = trans_doc[0]
                     pix = get_page_image(page)
-                    st.image(pix.tobytes(), caption=f"Page {st.session_state.current_page + i + 1}", use_container_width=True)
+                    page_num = st.session_state.current_page + i
+                    caption = f"Page {page_num + 1}"
+                    if translator_type == "DeepL":
+                        caption += (" · Google Translate"
+                                    if page_num in google_pages else " · DeepL")
+                    st.image(pix.tobytes(), caption=caption, use_container_width=True)
+
+                if translator_type == "DeepL":
+                    show_fallback_notice(notice_box)
+                    show_fallback_notice(fallback_box)
             
             except Exception as e:
                 st.error(f"Translation error: {str(e)}")
@@ -555,19 +732,9 @@ def main():
                         use_container_width=True):
                 try:
                     # Initialize translator based on user selection
-                    if translator_type == "Google":
-                        translator = GoogleTranslator(
-                            source=source_lang,
-                            target=target_lang_code
-                        )
-                    else:
-                        translator = OpenAICompatibleTranslator(
-                            source=source_lang,
-                            target=target_lang_code,
-                            api_key=st.session_state.api_settings.get('api_key'),
-                            base_url=st.session_state.api_settings.get('api_base'),
-                            model=st.session_state.api_settings.get('model')
-                        )
+                    translator = make_translator(
+                        translator_type, source_lang, target_lang_code
+                    )
 
                     # Translate all pages
                     output_doc = pymupdf.open()

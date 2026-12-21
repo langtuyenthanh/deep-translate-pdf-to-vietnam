@@ -8,6 +8,12 @@ from .core import (
     write_translated_block,
     write_translated_page,
 )
+from .fallback import (
+    DeeplWithGoogleFallback,
+    deepl_usage,
+    ENGINE_DEEPL,
+    ENGINE_GOOGLE,
+)
 
 __all__ = [
     "COLOR_MAP",
@@ -16,4 +22,8 @@ __all__ = [
     "get_blocks",
     "write_translated_block",
     "write_translated_page",
+    "DeeplWithGoogleFallback",
+    "deepl_usage",
+    "ENGINE_DEEPL",
+    "ENGINE_GOOGLE",
 ]

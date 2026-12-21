@@ -42,6 +42,26 @@ https://huggingface.co/spaces/davideuler/pdf-translator-for-human
 
 * Other OpenAI Compatible LLMs like GLM/Moonshot etc.
 
+## Dịch Anh → Việt bằng DeepL (tự chuyển sang Google khi hết quota)
+
+Mặc định app dịch **English → Tiếng Việt** bằng **DeepL**. Nhập DeepL API key ở
+sidebar (key gói Free kết thúc bằng `:fx`), hoặc đặt sẵn:
+
+``` bash
+export DEEPL_API_KEY=xxxxxxxx:fx
+streamlit run app.py
+```
+
+* Sidebar hiển thị số ký tự DeepL đã dùng / còn lại.
+* Khi DeepL hết quota (HTTP 456), key sai, hoặc DeepL lỗi liên tục, app tự chuyển
+  sang Google Translate và báo **"từ trang X trở đi đang dùng Google Translate"**,
+  kèm danh sách các trang đã dịch bằng Google. Chú thích dưới mỗi trang dịch cũng
+  ghi rõ `DeepL` hay `Google Translate`.
+* Trang dịch bằng Google không được lưu vào cache trang, nên khi quota DeepL được
+  làm mới, các trang đó sẽ được dịch lại bằng DeepL.
+
+CLI: `python translator_cli.py --translator deepl --source en --target vi input.pdf`
+
 ## Start the Web Application for PDF Translator for Human
 
 
