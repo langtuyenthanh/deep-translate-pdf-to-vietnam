@@ -2,3 +2,4 @@ git+https://github.com/davideuler/pdf-translator-for-human.git
 openai==2.38.0
 PyMuPDF==1.25.2
 streamlit==1.58.0
+starlette<1.8  # streamlit 1.58 media files return HTTP 500 with starlette>=1.8

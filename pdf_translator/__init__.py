@@ -12,6 +12,7 @@ from .fallback import (
     DeeplWithGoogleFallback,
     deepl_usage,
     ENGINE_DEEPL,
+    ENGINE_GCLOUD,
     ENGINE_GOOGLE,
 )
 
@@ -25,5 +26,6 @@ __all__ = [
     "DeeplWithGoogleFallback",
     "deepl_usage",
     "ENGINE_DEEPL",
+    "ENGINE_GCLOUD",
     "ENGINE_GOOGLE",
 ]

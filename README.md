@@ -54,13 +54,20 @@ streamlit run app.py
 
 * Sidebar hiển thị số ký tự DeepL đã dùng / còn lại.
 * Khi DeepL hết quota (HTTP 456), key sai, hoặc DeepL lỗi liên tục, app tự chuyển
-  sang Google Translate và báo **"từ trang X trở đi đang dùng Google Translate"**,
-  kèm danh sách các trang đã dịch bằng Google. Chú thích dưới mỗi trang dịch cũng
-  ghi rõ `DeepL` hay `Google Translate`.
+  sang Google và báo **"từ trang X trở đi đang dùng Google"**, kèm danh sách các
+  trang đã dịch bằng từng dịch vụ Google. Chú thích dưới mỗi trang dịch cũng ghi rõ
+  `DeepL`, `Google Cloud` hay `Google Translate`.
+* Thứ tự dự phòng: **DeepL → Google Cloud Translation API → Google Translate miễn phí**.
+  Google Cloud chỉ được dùng khi có key (nhập ở sidebar hoặc
+  `export GOOGLE_CLOUD_TRANSLATE_API_KEY=...`). Tạo key: bật "Cloud Translation API"
+  trong Google Cloud Console → APIs & Services → Credentials → Create API key.
+  Bản miễn phí của Google Translate có thể bị Google chặn tạm thời (lỗi 429 / CAPTCHA)
+  nếu dịch nhiều.
 * Trang dịch bằng Google không được lưu vào cache trang, nên khi quota DeepL được
   làm mới, các trang đó sẽ được dịch lại bằng DeepL.
 
 CLI: `python translator_cli.py --translator deepl --source en --target vi input.pdf`
+(thêm `--google-api-key ...` để dùng Google Cloud làm dự phòng)
 
 ## Start the Web Application for PDF Translator for Human
 

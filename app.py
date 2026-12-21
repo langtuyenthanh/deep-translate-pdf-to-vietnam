@@ -21,6 +21,7 @@ from pdf_translator import (
     DeeplWithGoogleFallback,
     deepl_usage,
     ENGINE_DEEPL,
+    ENGINE_GCLOUD,
     ENGINE_GOOGLE,
 )
 
@@ -70,6 +71,8 @@ TRANSLATOR_CONFIG = {
     # DeepL settings; falls back to Google Translate when the quota runs out
     "deepl": {
         "default_api_key": os.getenv("DEEPL_API_KEY", ""),
+        # Google Cloud Translation API key, used before free Google Translate
+        "google_cloud_api_key": os.getenv("GOOGLE_CLOUD_TRANSLATE_API_KEY", ""),
     },
     # OpenAI settings (used only if type is "OpenAI")
     "openai": {
@@ -99,6 +102,12 @@ def parse_args():
         help='DeepL API key (or set the DEEPL_API_KEY env var)'
     )
     parser.add_argument(
+        '--google-api-key',
+        type=str,
+        help='Google Cloud Translation API key used when DeepL runs out '
+             '(or set GOOGLE_CLOUD_TRANSLATE_API_KEY)'
+    )
+    parser.add_argument(
         '--api-base',
         type=str,
         help='API base URL for the translator'
@@ -124,6 +133,8 @@ def update_translator_config(args):
     }.get(args.translator.lower(), "OpenAI")
     if args.deepl_api_key:
         TRANSLATOR_CONFIG["deepl"]["default_api_key"] = args.deepl_api_key
+    if args.google_api_key:
+        TRANSLATOR_CONFIG["deepl"]["google_cloud_api_key"] = args.google_api_key
 
     if args.translator.lower() == "google":
         if args.api_base:
@@ -261,23 +272,30 @@ def _translate_blocks_deepl(texts, translator, target_lang):
     source = translator._source
     results = [None] * len(texts)
     misses_idx, misses_text = [], []
-    used_google = False
+    google_engines = set()  # Google engines that served this page
 
     def cache_get(engine, text):
         model = translator.model if engine == ENGINE_DEEPL else ""
         return translation_cache.get(engine, source, target_lang, model, text)
 
+    # Fallback results are only reused while the better engine is out.
+    lookup = [ENGINE_DEEPL]
+    if translator.exhausted:
+        lookup.append(ENGINE_GCLOUD)
+        if translator.gcloud_exhausted:
+            lookup.append(ENGINE_GOOGLE)
+
     for i, text in enumerate(texts):
         if not text or not text.strip():
             results[i] = text
             continue
-        cached = cache_get(ENGINE_DEEPL, text)
-        if cached is None and translator.exhausted:
-            cached = cache_get(ENGINE_GOOGLE, text)
+        for engine in lookup:
+            cached = cache_get(engine, text)
             if cached is not None:
-                used_google = True
-        if cached is not None:
-            results[i] = cached
+                results[i] = cached
+                if engine != ENGINE_DEEPL:
+                    google_engines.add(engine)
+                break
         else:
             misses_idx.append(i)
             misses_text.append(text)
@@ -288,8 +306,8 @@ def _translate_blocks_deepl(texts, translator, target_lang):
         for idx, text, out, engine in zip(
             misses_idx, misses_text, translated, translator.last_engines
         ):
-            if engine == ENGINE_GOOGLE:
-                used_google = True
+            if engine != ENGINE_DEEPL:
+                google_engines.add(engine)
             if out is None:
                 results[idx] = text
                 failed += 1
@@ -298,16 +316,17 @@ def _translate_blocks_deepl(texts, translator, target_lang):
             model = translator.model if engine == ENGINE_DEEPL else ""
             translation_cache.put(engine, source, target_lang, model, text, out)
 
-    if used_google:
-        translator.mark_google_used()
-    return results, failed, used_google
+    for engine in google_engines:
+        translator.mark_google_used(engine)
+    return results, failed, bool(google_engines)
 
 
-def get_deepl_state(api_key: str) -> dict:
+def get_deepl_state(api_key: str, gcloud_key: str) -> dict:
     """Per-key DeepL/Google fallback state that survives Streamlit reruns."""
+    keys = (api_key, gcloud_key)
     state = st.session_state.get("deepl_state")
-    if state is None or state.get("api_key") != api_key:
-        state = {"api_key": api_key}
+    if state is None or state.get("keys") != keys:
+        state = {"keys": keys}
         st.session_state.deepl_state = state
     return state
 
@@ -317,13 +336,15 @@ def make_translator(translator_type, source_lang, target_lang_code):
         return GoogleTranslator(source=source_lang, target=target_lang_code)
     if translator_type == "DeepL":
         api_key = st.session_state.api_settings.get('deepl_api_key', '')
+        gcloud_key = st.session_state.api_settings.get('google_cloud_key', '')
         return DeeplWithGoogleFallback(
             api_key=api_key,
+            google_cloud_key=gcloud_key,
             source=source_lang,
             target=target_lang_code,
-            state=get_deepl_state(api_key),
+            state=get_deepl_state(api_key, gcloud_key),
             on_switch=lambda page, reason: st.toast(
-                f"⚠️ {reason}. Chuyển sang Google Translate từ trang {page}."
+                f"⚠️ {reason}. Chuyển sang Google từ trang {page}."
             ),
         )
     return OpenAICompatibleTranslator(
@@ -341,12 +362,31 @@ def show_fallback_notice(container):
     first = state.get("fallback_from_page")
     if first is None:
         return
-    pages = sorted(state.get("google_pages", ()))
-    container.warning(
+    page_engines = state.get("page_engines", {})
+    lines = [
         f"**{state.get('reason') or 'DeepL không dùng được'}** — "
-        f"từ **trang {first}** trở đi đang dùng **Google Translate**.\n\n"
-        f"Các trang đã dịch bằng Google: {', '.join(map(str, pages))}"
-    )
+        f"từ **trang {first}** trở đi đang dùng **Google**.",
+    ]
+    for engine, label in ((ENGINE_GCLOUD, "Google Cloud Translation API"),
+                          (ENGINE_GOOGLE, "Google Translate (miễn phí)")):
+        pages = sorted(p for p, e in page_engines.items() if engine in e)
+        if pages:
+            lines.append(
+                f"Trang dịch bằng {label}: {', '.join(map(str, pages))}"
+            )
+    if state.get("gcloud_reason"):
+        lines.append(state["gcloud_reason"])
+    container.warning("\n\n".join(lines))
+
+
+def page_engine_label(page_num: int) -> str:
+    """Caption suffix telling which engine translated a page (0-based)."""
+    state = st.session_state.get("deepl_state") or {}
+    if page_num not in st.session_state.get("last_google_pages", set()):
+        return "DeepL"
+    engines = state.get("page_engines", {}).get(page_num + 1, set())
+    names = {ENGINE_GCLOUD: "Google Cloud", ENGINE_GOOGLE: "Google Translate"}
+    return " + ".join(names[e] for e in sorted(engines) if e in names) or "Google"
 
 
 def translate_pdf_pages(doc, doc_bytes, start_page, num_pages, translator, text_color, translator_name, target_lang):
@@ -611,6 +651,14 @@ def main():
                         f"DeepL đã dùng {used:,} / {limit:,} ký tự "
                         f"(còn {max(limit - used, 0):,})"
                     )
+            gcloud_key = st.text_input(
+                "Google Cloud API Key (dự phòng, tùy chọn)",
+                value=TRANSLATOR_CONFIG["deepl"]["google_cloud_api_key"],
+                type="password",
+                help="Dùng Cloud Translation API khi DeepL hết quota. "
+                     "Không có key thì dùng Google Translate miễn phí."
+            ).strip()
+            st.session_state.api_settings['google_cloud_key'] = gcloud_key
             fallback_box = st.empty()
         elif translator_type == "OpenAI Compatible":
             api_key = st.text_input(
@@ -680,15 +728,13 @@ def main():
                 )
                 
                 # Display translated pages
-                google_pages = st.session_state.get("last_google_pages", set())
                 for i, trans_doc in enumerate(translated_pages):
                     page = trans_doc[0]
                     pix = get_page_image(page)
                     page_num = st.session_state.current_page + i
                     caption = f"Page {page_num + 1}"
                     if translator_type == "DeepL":
-                        caption += (" · Google Translate"
-                                    if page_num in google_pages else " · DeepL")
+                        caption += " · " + page_engine_label(page_num)
                     st.image(pix.tobytes(), caption=caption, use_container_width=True)
 
                 if translator_type == "DeepL":

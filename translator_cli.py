@@ -22,7 +22,7 @@ TRANSLATORS = {
 
 def translate_pdf(input_file: str, source_lang: str, target_lang: str, layer: str = "Text",
                   translator_name: str = "google", text_color: str = "darkred", keep_original: bool = True,
-                  deepl_api_key: str = ""):
+                  deepl_api_key: str = "", google_api_key: str = ""):
     """
     Translate a PDF file from source language to target language
 
@@ -44,6 +44,8 @@ def translate_pdf(input_file: str, source_lang: str, target_lang: str, layer: st
     if translator_name == 'deepl':
         translator = DeeplWithGoogleFallback(
             api_key=deepl_api_key or os.getenv("DEEPL_API_KEY", ""),
+            google_cloud_key=google_api_key
+            or os.getenv("GOOGLE_CLOUD_TRANSLATE_API_KEY", ""),
             source=source_lang,
             target=target_lang,
             on_switch=lambda page, reason: print(
@@ -84,9 +86,12 @@ def translate_pdf(input_file: str, source_lang: str, target_lang: str, layer: st
     doc.ez_save(output_file)
     print(f"Translated PDF saved as: {output_file}")
     if translator_name == 'deepl' and translator.state.get("fallback_from_page"):
-        pages = sorted(translator.state["google_pages"])
-        print(f"Google Translate used from page {translator.state['fallback_from_page']} "
-              f"({translator.state['reason']}). Pages: {', '.join(map(str, pages))}")
+        print(f"Google used from page {translator.state['fallback_from_page']} "
+              f"({translator.state['reason']}).")
+        for page, engines in sorted(translator.state["page_engines"].items()):
+            print(f"  page {page}: {', '.join(sorted(engines))}")
+        if translator.state.get("gcloud_reason"):
+            print(f"Google Cloud: {translator.state['gcloud_reason']}")
 
 
 def main():
@@ -132,6 +137,9 @@ def main():
                         help='Color of translated text (default: darkred)')
     parser.add_argument('--deepl-api-key', default='',
                         help='DeepL API key (or set DEEPL_API_KEY)')
+    parser.add_argument('--google-api-key', default='',
+                        help='Google Cloud Translation API key, used when DeepL runs out '
+                             '(or set GOOGLE_CLOUD_TRANSLATE_API_KEY)')
     parser.add_argument('--no-original', action='store_true',
                         help='Do not keep original text in base layer (default: False)')
 
@@ -140,7 +148,7 @@ def main():
     try:
         translate_pdf(args.input_file, args.source, args.target, args.layer,
                       args.translator, args.color, not args.no_original,
-                      args.deepl_api_key)
+                      args.deepl_api_key, args.google_api_key)
     except Exception as e:
         print(f"Error: {str(e)}")
         exit(1)
