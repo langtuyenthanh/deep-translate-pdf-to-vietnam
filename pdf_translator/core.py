@@ -22,8 +22,15 @@ _WHITE = pymupdf.pdfcolor["white"]
 
 
 def color_to_rgb(name: str) -> Tuple[float, float, float]:
-    """Resolve a color name to an (R, G, B) tuple, defaulting to darkred."""
-    return COLOR_MAP.get((name or "").lower(), COLOR_MAP["darkred"])
+    """Resolve a color name or '#rrggbb' hex to an (R, G, B) tuple in 0..1,
+    defaulting to darkred."""
+    name = (name or "").strip().lower()
+    if name.startswith("#") and len(name) == 7:
+        try:
+            return tuple(int(name[i:i + 2], 16) / 255 for i in (1, 3, 5))
+        except ValueError:
+            pass
+    return COLOR_MAP.get(name, COLOR_MAP["darkred"])
 
 
 def color_css(name: str) -> str:

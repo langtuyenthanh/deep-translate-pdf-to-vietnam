@@ -14,6 +14,7 @@ from deep_translator.openai_compatible import (
 import logging
 import argparse
 import translation_cache
+from pdf_translator.recolor import recolor_pdf_text
 from pdf_translator import (
     COLOR_MAP,
     get_blocks,
@@ -153,7 +154,7 @@ def get_cache_dir():
     cache_dir.mkdir(exist_ok=True)
     return cache_dir
 
-def get_cache_key(doc_info: dict, page_num: int, translator_name: str, target_lang: str, text_content: str):
+def get_cache_key(doc_info: dict, page_num: int, translator_name: str, target_lang: str, text_content: str, text_color: str = ""):
     """Generate cache key for a specific page translation.
 
     Uses SHA-256 over the full (doc_meta, page, translator, target, content)
@@ -167,6 +168,7 @@ def get_cache_key(doc_info: dict, page_num: int, translator_name: str, target_la
         translator_name,
         target_lang,
         text_content,
+        text_color,  # the page PDF is drawn in this color
     ])
     digest = hashlib.sha256(payload.encode('utf-8')).hexdigest()
     return f"{digest}.pdf"
@@ -418,13 +420,15 @@ def translate_pdf_pages(doc, doc_bytes, start_page, num_pages, translator, text_
             page_num,
             translator_name,
             target_lang,
-            text_content
+            text_content,
+            text_color,
         )
         
         cached_doc = get_cached_translation(cache_key)
         
         if cached_doc is not None:
             translated_pages.append(cached_doc)
+            remember_translated_page(page_num, cached_doc)
             cache_hits += 1
             logging.info(f"Cache hit: Using cached translation for page {page_num + 1}")
             status_text.text(f"Using cached translation for page {page_num + 1}")
@@ -473,6 +477,7 @@ def translate_pdf_pages(doc, doc_bytes, start_page, num_pages, translator, text_
                 save_translation_cache(new_doc, cache_key)
                 logging.info(f"Cached new translation for page {page_num + 1}")
             translated_pages.append(new_doc)
+            remember_translated_page(page_num, new_doc)
         
         # Update progress
         progress = (i + 1) / total_pages
@@ -485,6 +490,31 @@ def translate_pdf_pages(doc, doc_bytes, start_page, num_pages, translator, text_
 
     st.session_state.last_google_pages = google_pages
     return translated_pages
+
+def remember_translated_page(page_num: int, page_doc) -> None:
+    """Keep each translated page so the user can download it later."""
+    st.session_state.setdefault("done_pages", {})[page_num] = page_doc.tobytes()
+
+
+def reset_done_pages_if_changed(signature: tuple) -> None:
+    """Forget translated pages when the file or translation settings change,
+    so a download never mixes pages made with different settings."""
+    if st.session_state.get("done_pages_sig") != signature:
+        st.session_state.done_pages_sig = signature
+        st.session_state.done_pages = {}
+        st.session_state.all_translated = False
+
+
+def build_translated_pdf(done_pages: dict) -> bytes:
+    """Merge translated pages (in page order) into one compressed PDF."""
+    out = pymupdf.open()
+    for page_num in sorted(done_pages):
+        with pymupdf.open(stream=done_pages[page_num], filetype="pdf") as src:
+            out.insert_pdf(src)
+    data = out.tobytes(garbage=4, deflate=True, clean=True)
+    out.close()
+    return data
+
 
 def get_page_image(page, scale=2):
     """Get high quality image from PDF page"""
@@ -531,25 +561,96 @@ def translate_all_pages(
         kwargs.get('target_lang', 'zh-CN')
     )
     
-    # Combine all pages into one PDF with compression
-    output_path = kwargs.get('output_path', 'output.pdf')
+    # Combine all pages into one PDF. (Pages are also kept in
+    # st.session_state.done_pages for the Download button.)
     for trans_doc in translated_pages:
         output_doc.insert_pdf(trans_doc)
-    
-    # Save with compression options
-    output_doc.save(
-        output_path,
-        garbage=4,
-        deflate=True,
-        clean=True,
-        linear=True
-    )
-    
+
+    output_path = kwargs.get('output_path')
+    if output_path:
+        # linear=True is not supported by PyMuPDF >= 1.26, so it is not used
+        output_doc.save(output_path, garbage=4, deflate=True, clean=True)
+
     return output_doc
 
 @st.cache_data(ttl=60, show_spinner=False)
 def cached_deepl_usage(api_key: str):
     return deepl_usage(api_key)
+
+
+def recolor_mode(uploaded_file):
+    """'Đổi màu chữ' mode: recolor the original PDF's text, no translation."""
+    with st.sidebar:
+        st.subheader("Đổi màu chữ")
+        color = st.color_picker("Màu đích", value="#1A7F37")
+        st.caption(
+            "Chỉ đổi màu chữ của PDF gốc. Không dịch, không đổi nội dung, "
+            "font, vị trí hay hình ảnh."
+        )
+
+    if uploaded_file is None:
+        st.info("Tải một file PDF lên để đổi màu chữ.")
+        return
+
+    doc_bytes = uploaded_file.getvalue()
+    doc = pymupdf.open(stream=doc_bytes)
+    source_key = (uploaded_file.name, len(doc_bytes),
+                  hashlib.sha256(doc_bytes).hexdigest())
+
+    if st.button("Đổi màu chữ", type="primary"):
+        with st.spinner("Đang đổi màu chữ..."):
+            try:
+                new_bytes, n_text = recolor_pdf_text(doc_bytes, color)
+            except Exception as e:  # noqa: BLE001
+                st.error(f"Không đổi được màu chữ: {e}")
+                logging.exception("Recolor failed")
+                return
+        st.session_state.recolored = {
+            "source": source_key, "color": color,
+            "bytes": new_bytes, "n_text": n_text,
+        }
+
+    result = st.session_state.get("recolored")
+    if not result or result["source"] != source_key:
+        st.info(f"Chọn màu ở thanh bên rồi bấm **Đổi màu chữ** "
+                f"({doc.page_count} trang).")
+        return
+
+    if result["n_text"] == 0:
+        st.warning(
+            "Không tìm thấy chữ trong PDF này (có thể là bản scan / ảnh), "
+            "nên không có gì để đổi màu."
+        )
+    else:
+        msg = f"Đã đổi màu chữ sang {result['color']}."
+        if result["color"] != color:
+            msg += " Bấm lại **Đổi màu chữ** để dùng màu mới đã chọn."
+        st.success(msg)
+
+    stem = uploaded_file.name.rsplit(".", 1)[0]
+    st.download_button(
+        "Tải PDF đã đổi màu",
+        result["bytes"],
+        file_name=f"{stem}_{result['color'].lstrip('#')}.pdf",
+        mime="application/pdf",
+        on_click="ignore",
+    )
+
+    new_doc = pymupdf.open(stream=result["bytes"])
+    page_num = 0
+    if doc.page_count > 1:
+        page_num = st.number_input(
+            "Xem trang", min_value=1, max_value=doc.page_count, value=1
+        ) - 1
+    col1, col2 = st.columns(2)
+    with col1:
+        st.header("Gốc")
+        st.image(get_page_image(doc[page_num]).tobytes(),
+                 caption=f"Page {page_num + 1}", use_container_width=True)
+    with col2:
+        st.header("Đã đổi màu")
+        st.image(get_page_image(new_doc[page_num]).tobytes(),
+                 caption=f"Page {page_num + 1}", use_container_width=True)
 
 
 def init_session_state():
@@ -577,7 +678,16 @@ def main():
     # Sidebar configuration
     with st.sidebar:
         st.header("Settings")
-        
+
+        # Created before the new-file st.rerun() below so its value is kept
+        mode = st.radio(
+            "Chế độ",
+            options=["Dịch PDF", "Đổi màu chữ"],
+            horizontal=True,
+            key="mode",
+            help="'Đổi màu chữ' chỉ đổi màu chữ của PDF gốc, không dịch."
+        )
+
         uploaded_file = st.file_uploader("Choose a PDF file", type="pdf")
         
         # Reset session state when a new file is uploaded
@@ -590,6 +700,12 @@ def main():
             st.session_state.previous_file = uploaded_file.name
             st.session_state.pop("deepl_state", None)
             st.rerun()
+
+    if mode == "Đổi màu chữ":
+        recolor_mode(uploaded_file)
+        return
+
+    with st.sidebar:
             
         # Add source language selection
         source_lang_name = st.selectbox(
@@ -606,11 +722,18 @@ def main():
             value=DEFAULT_PAGES_PER_LOAD
         )
         
-        text_color = st.selectbox(
+        custom_color_label = "Tùy chọn màu…"
+        color_choice = st.selectbox(
             "Translation Color",
-            options=list(COLOR_MAP.keys()),
-            index=0
+            options=list(COLOR_MAP.keys()) + [custom_color_label],
+            index=0,
+            help="Màu chữ của bản dịch. Đổi màu không tốn thêm lượt dịch: "
+                 "các đoạn đã dịch được lấy lại từ cache rồi vẽ màu mới."
         )
+        if color_choice == custom_color_label:
+            text_color = st.color_picker("Chọn màu chữ", value="#CC0000")
+        else:
+            text_color = color_choice
         
         target_lang = st.selectbox(
             "Target Language",
@@ -691,6 +814,10 @@ def main():
     if uploaded_file is not None:
         doc_bytes = uploaded_file.read()
         doc = pymupdf.open(stream=doc_bytes)
+        reset_done_pages_if_changed((
+            uploaded_file.name, len(doc_bytes), source_lang,
+            target_lang_code, translator_type, text_color,
+        ))
         notice_box = st.empty()
 
         # Create two columns for side-by-side display
@@ -782,23 +909,19 @@ def main():
                         translator_type, source_lang, target_lang_code
                     )
 
-                    # Translate all pages
-                    output_doc = pymupdf.open()
-                    output_path = f"translated_{uploaded_file.name}"
-                    output_doc = translate_all_pages(
+                    # Translate all pages (kept in session for Download)
+                    translate_all_pages(
                         doc,
-                        output_doc,
+                        pymupdf.open(),
                         translator,
                         st.empty(),
                         pages_per_load,
                         text_color=text_color,
                         translator_name=translator_type,
                         target_lang=target_lang_code,
-                        output_path=output_path
                     )
-                    
+
                     st.session_state.all_translated = True
-                    st.session_state.translated_doc = output_path
                     st.rerun()
                 except Exception as e:
                     st.error(f"Translation error: {str(e)}")
@@ -807,24 +930,32 @@ def main():
         
         # Download button
         with button_col4:
-            if not st.session_state.all_translated:
-                st.markdown(
-                    """
-                    <div title="You can download the translated file after all content has been translated">
-                        <button style="width: 100%" disabled>Download</button>
-                    </div>
-                    """,
-                    unsafe_allow_html=True
-                )
+            done_pages = dict(st.session_state.get("done_pages", {}))
+            n_done = len(done_pages)
+            if n_done == 0:
+                st.button("Download", disabled=True, use_container_width=True,
+                          help="Chưa có trang nào được dịch.")
             else:
-                with open(st.session_state.translated_doc, "rb") as file:
-                    st.download_button(
-                        "Download",
-                        file,
-                        file_name=f"translated_{uploaded_file.name}",
-                        mime="application/pdf",
-                        use_container_width=True
-                    )
+                complete = n_done >= doc.page_count
+                stem = uploaded_file.name.rsplit(".", 1)[0]
+                if complete:
+                    label = "Tải bản dịch (đầy đủ)"
+                    file_name = f"{stem}_{target_lang_code}.pdf"
+                else:
+                    label = f"Tải bản dịch ({n_done}/{doc.page_count} trang)"
+                    file_name = f"{stem}_{target_lang_code}_{n_done}-trang.pdf"
+                st.download_button(
+                    label,
+                    # built only when clicked; a snapshot of the pages so far
+                    lambda pages=done_pages: build_translated_pdf(pages),
+                    file_name=file_name,
+                    mime="application/pdf",
+                    on_click="ignore",
+                    use_container_width=True,
+                    help=None if complete else
+                    "Chỉ gồm các trang đã dịch. Bấm 'Translate All' để "
+                    "dịch và tải toàn bộ tài liệu.",
+                )
     else:
         st.info("Please upload a PDF file to begin translation")
 

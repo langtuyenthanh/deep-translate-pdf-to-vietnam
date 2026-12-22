@@ -133,8 +133,9 @@ def main():
                         choices=list(TRANSLATORS.keys()),
                         help='Translator to use (default: google)')
     parser.add_argument('--color', '-c', default='darkred',
-                        choices=list(COLOR_MAP.keys()),
-                        help='Color of translated text (default: darkred)')
+                        help='Color of translated text: one of '
+                             f"{', '.join(COLOR_MAP)} or a hex code like '#1a7f37' "
+                             '(default: darkred)')
     parser.add_argument('--deepl-api-key', default='',
                         help='DeepL API key (or set DEEPL_API_KEY)')
     parser.add_argument('--google-api-key', default='',

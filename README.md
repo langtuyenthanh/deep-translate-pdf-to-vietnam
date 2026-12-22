@@ -69,6 +69,14 @@ streamlit run app.py
 CLI: `python translator_cli.py --translator deepl --source en --target vi input.pdf`
 (thêm `--google-api-key ...` để dùng Google Cloud làm dự phòng)
 
+## Đổi màu chữ PDF (không dịch)
+
+Ở sidebar chọn **Chế độ: Đổi màu chữ**, chọn màu đích rồi bấm **Đổi màu chữ**.
+App chỉ sửa lệnh màu của phần chữ trong PDF gốc: không dịch, không đổi nội dung,
+font, vị trí, hình ảnh hay hình vẽ. Có xem trước gốc / đã đổi màu và nút tải về.
+Chữ nằm trong ảnh (bản scan) hoặc đã bị chuyển thành đường vẽ thì không đổi được.
+Cần thêm thư viện `pikepdf` (`pip install pikepdf`).
+
 ## Start the Web Application for PDF Translator for Human
 
 
